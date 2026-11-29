@@ -1,11 +1,16 @@
 SOFT SHADOWS
 
+v1.7.7
+- Added support for the Round Path Ends mod: realistic path shadows (sharp and blurred) now have round ends
+- Wrap Ends is hidden for paths with two round ends, and the choice that would cut a round end straight is greyed out
+- Fixed path shadows not updating when the transitions of a path change (Fade, Grow/Shrink, ModifyPaths offset and fade distance)
+
 v1.7.6
 - Fixed realistic wall shadows flickering when a setting is changed or the wall is edited
 - Fixed realistic wall shadows not following the wall while moving a point with Edit Points
 - Fixed realistic wall shadows not updating when Bevel is turned on or off
 - Added support for the Roof Builder for Patterns mod in the Building Shadow Tool (Patterns Tool)
-- Added support for the new wall drawing of Dungeondraft 1.3.0.0
+- Added support for the new wall drawing of the upcoming Dungeondraft 1.3.0.0 update
 
 v1.7.5
 - Added a better multi-type selection support
