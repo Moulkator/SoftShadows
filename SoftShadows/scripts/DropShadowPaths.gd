@@ -597,6 +597,7 @@ func _live_update_realistic(path, cfg: Dictionary, changed = []) -> bool:
 			return false
 		mat.set_shader_param("shadow_color", shadow_color)
 		mat.set_shader_param("shadow_strength", opacity)
+		_attach_round_end_silhouettes(first, line, shadow_color, opacity)
 		first.position = offset
 		# Bombage : maj des uniformes de déplacement (vertex shader) sans rebuild.
 		if _bulge_enabled(cfg):
@@ -615,6 +616,7 @@ func _live_update_realistic(path, cfg: Dictionary, changed = []) -> bool:
 		if mat is ShaderMaterial:
 			mat.set_shader_param("shadow_color", shadow_color)
 			mat.set_shader_param("shadow_strength", opacity)
+		_attach_round_end_silhouettes(first, line, shadow_color, opacity)
 		return true
 	return false
 
@@ -1687,6 +1689,27 @@ func _reposition_shadow_offset(node, config):
 		elif n is MeshInstance2D or n is Line2D:
 			n.position = local_off
 
+# Round Path Ends: which round ends a path has (their silhouette is part of the shadow).
+# Kept out of _get_points_hash: copy detection compares that hash, and a pasted path only
+# gets its round ends a few frames after its source has been matched.
+func _round_ends_hash(path) -> int:
+	var line = get_line2d(path)
+	if line == null:
+		return 0
+	# Also their texture, width and points: Round Path Ends updates them in its own update(),
+	# possibly just after this mod rebuilt the shadow for the same change (new texture, width
+	# or points) -> the shadow is rebuilt once more with the up to date round ends.
+	var h = 0
+	for ch in line.get_children():
+		if ch is Line2D and ch.has_meta("round_path_end") and not ch.is_queued_for_deletion():
+			h = h * 31 + str(ch.name).hash()
+			h = h * 31 + (ch.texture.get_rid().get_id() if ch.texture != null else 0)
+			h = h * 31 + int(ch.width * 10)
+			for p in ch.points:
+				h = h * 31 + int(p.x * 10) + int(p.y * 10) * 7
+	return h
+
+
 func _get_transitions_hash(path) -> int:
 	if path == null or not is_instance_valid(path):
 		return 0
@@ -2301,6 +2324,11 @@ func _on_monitor_tick():
 		_native_heal_count = 0
 		_history_force_resync()
 
+	# Round Path Ends: round ends added or removed on the selected paths change which
+	# Wrap Ends options make sense
+	if ui_config.has("crop_ends_hbox") and _selected_round_ends() != ui_config.get("round_ends_state", [false, false]):
+		_update_crop_blur_visibility()
+
 	# Sync BelowLayer container visibility with Pathways node (HideLayers compat)
 	# and clean up orphan meshes from deleted paths.
 	var _cur_level = global.World.GetCurrentLevel()
@@ -2426,7 +2454,9 @@ func _on_monitor_tick():
 
 		var new_hash = _get_points_hash(scan_node)
 		var old_hash = _all_points_hashes.get(node_id, 0)
-		var new_geom = _get_points_hash(scan_node, true)
+		# Transitions (Fade, Grow / Shrink, ModifyPaths offset and fade distance) and round
+		# ends change the shadow silhouette too: any change rebuilds it, not only the UI.
+		var new_geom = (_get_points_hash(scan_node, true) * 31 + _round_ends_hash(scan_node)) * 31 + _get_transitions_hash(scan_node)
 		var old_geom = _all_geom_hashes.get(node_id, 0)
 		if new_geom != old_geom:
 			# Vraie modif (points / largeur / texture) -> reconstruction. Pour le
@@ -4294,10 +4324,42 @@ func _update_crop_blur_visibility():
 	var dir = _get_selected_direction()
 	ui_config["crop_blur_hbox"].visible = realistic and dir != ShadowDirection.BOTH
 	# Crop Ends : Realistic, toute direction (y compris Both).
+	# Round Path Ends: an end with a round end always wraps (see _path_cut_flags). Wrap
+	# Ends is hidden when every selected path has both, and the choice that would cut a
+	# round end straight is greyed out.
+	var rends = _selected_round_ends()
+	ui_config["round_ends_state"] = rends
+	var both_round = rends[0] and rends[1]
 	if ui_config.has("crop_ends_hbox"):
-		ui_config["crop_ends_hbox"].visible = realistic
+		ui_config["crop_ends_hbox"].visible = realistic and not both_round
 	if ui_config.has("wrap_which_hbox"):
-		ui_config["wrap_which_hbox"].visible = realistic and ui_config["crop_ends_check"].pressed
+		ui_config["wrap_which_hbox"].visible = realistic and ui_config["crop_ends_check"].pressed and not both_round
+	# "Start" wraps the start only and cuts the end; "End" the other way round
+	var cut_side_round = [rends[1], rends[0]]
+	for i in range(2):
+		var key = "wrap_which_btn_" + str(i)
+		if ui_config.has(key):
+			ui_config[key].disabled = cut_side_round[i]
+			ui_config[key].hint_tooltip = "This would cut a round end (Round Path Ends) straight: round ends always wrap." if cut_side_round[i] else ""
+
+
+# Round Path Ends: [every selected path has a round start, every one has a round end]
+func _selected_round_ends() -> Array:
+	var r_in = true
+	var r_out = true
+	var any = false
+	var select_tool = global.Editor.Tools["SelectTool"] if global != null and global.Editor != null else null
+	if select_tool == null:
+		return [false, false]
+	for node in select_tool.Selected:
+		if not is_shadow_node_type(node):
+			continue
+		any = true
+		r_in = r_in and node.has_node("RoundPathEndIn")
+		r_out = r_out and node.has_node("RoundPathEndOut")
+	if not any:
+		return [false, false]
+	return [r_in, r_out]
 
 func _set_render_mode_buttons(active_index: int):
 	# Remembered so re-clicking the active mode does not swap opacities.
@@ -7122,12 +7184,21 @@ func _path_cfg_crop_ends(path) -> bool:
 func _path_cut_flags(path) -> Array:
 	if path == null or not is_instance_valid(path):
 		return [false, false]
+	var flags
 	var iid = path.get_instance_id()
 	if _path_crop_ends_cfg.has(iid):
-		return _path_crop_ends_cfg[iid]
-	if not path.has_meta("node_id") or not global.ModMapData.has(SHADOW_DATA_KEY):
+		flags = _path_crop_ends_cfg[iid].duplicate()
+	elif not path.has_meta("node_id") or not global.ModMapData.has(SHADOW_DATA_KEY):
 		return [false, false]
-	return _ends_cut_flags(global.ModMapData[SHADOW_DATA_KEY].get(str(path.get_meta("node_id"))))
+	else:
+		flags = _ends_cut_flags(global.ModMapData[SHADOW_DATA_KEY].get(str(path.get_meta("node_id"))))
+	# Round Path Ends: an end with a round end is never cut straight, its shadow wraps
+	# around the round end (whose silhouette is added to the shadow)
+	if path.has_node("RoundPathEndIn"):
+		flags[0] = false
+	if path.has_node("RoundPathEndOut"):
+		flags[1] = false
+	return flags
 
 # [cut_start, cut_end] of the Realistic end crop. crop_ends (Wrap Ends OFF) cuts
 # both ends; Wrap Ends ON with wrap_which Start / End wraps that end only and cuts
@@ -7310,6 +7381,59 @@ func _apply_path_crop_params(mat, mask_tex):
 	mat.set_shader_param("crop_enabled", 1.0)
 	mat.set_shader_param("crop_mask", mask_tex)
 
+# Round Path Ends support: the round ends of a path are children Line2D of the path with the
+# meta "round_path_end", drawn by their own shader. Returns copies of them switched to that
+# shader's silhouette mode (half disc only, one colour, texture alpha * strength), to add to a
+# realistic shadow copy (as children, so they follow its offset). Widened by the current spread
+# like the copy of the path itself.
+func _round_end_silhouettes(line, color: Color, strength: float) -> Array:
+	var out = []
+	if line == null or not is_instance_valid(line):
+		return out
+	for ch in line.get_children():
+		if not (ch is Line2D) or not ch.has_meta("round_path_end") or not (ch.material is ShaderMaterial):
+			continue
+		if ch.is_queued_for_deletion() or ch.get_point_count() < 2:
+			continue
+		var c = Line2D.new()
+		c.name = "RoundEndShadow"
+		c.points = ch.points
+		c.width = ch.width + 2.0 * _realistic_spread_px_cur
+		c.texture = ch.texture
+		c.texture_mode = ch.texture_mode
+		c.joint_mode = ch.joint_mode
+		c.sharp_limit = ch.sharp_limit
+		c.round_precision = ch.round_precision
+		c.antialiased = ch.antialiased
+		c.begin_cap_mode = Line2D.LINE_CAP_NONE
+		c.end_cap_mode = Line2D.LINE_CAP_NONE
+		c.default_color = Color(1, 1, 1, 1)
+		for _sname in ["super", "Super"]:
+			var _sval = ch.get(_sname)
+			if _sval != null:
+				c.set(_sname, _sval)
+		var m = ch.material.duplicate()
+		m.set_shader_param("half_width", c.width * 0.5)
+		m.set_shader_param("silhouette", true)
+		m.set_shader_param("silhouette_color", Color(color.r, color.g, color.b, strength))
+		c.material = m
+		out.append(c)
+	return out
+
+
+# Replaces the round end silhouettes of a shadow copy (sharp copy, or copy rendered in a
+# capture viewport) with fresh ones: they follow the path's current round ends.
+func _attach_round_end_silhouettes(copy, line, color: Color, strength: float) -> void:
+	if copy == null or not is_instance_valid(copy):
+		return
+	for old in copy.get_children():
+		if old is Line2D and str(old.name).begins_with("RoundEndShadow"):
+			copy.remove_child(old)
+			old.queue_free()
+	for rend in _round_end_silhouettes(line, color, strength):
+		copy.add_child(rend)
+
+
 func _create_realistic_sharp(path, line, offset, shadow_color, opacity, behind_layer, bulge = null, radial = null):
 	var copy
 	if radial != null:
@@ -7343,6 +7467,7 @@ func _create_realistic_sharp(path, line, offset, shadow_color, opacity, behind_l
 		mat.set_shader_param("fade_distance", sp["fdist"])
 		_apply_bulge_uniforms(mat, bulge)
 		copy.material = mat
+	_attach_round_end_silhouettes(copy, line, shadow_color, opacity)
 	copy.position = offset
 	copy.z_as_relative = true
 	if behind_layer:
@@ -7502,6 +7627,7 @@ func _create_realistic_blurred(path, line, offset, shadow_color, opacity, behind
 
 	var copy = _new_realistic_copy(line, radial, true)
 	_setup_bake_copy(copy, line, scale_f, origin, bulge, radial)
+	_attach_round_end_silhouettes(copy, line, Color(1, 1, 1, 1), 1.0)
 	vp.add_child(copy)
 	# Crop at Center (Side A/B) et/ou Crop Ends : viewport masque aligné, capturé dans
 	# les MÊMES idle frames.
@@ -7896,6 +8022,7 @@ func _start_realistic_live(path, line, offset, shadow_color, opacity, behind_lay
 	var copy = _new_realistic_copy(line, radial, true, loop_nat)
 	_apply_bake_copy_props(copy, line, scale_f, bulge, radial, loop_nat)
 	copy.position = tsize * 0.5 - center * scale_f
+	_attach_round_end_silhouettes(copy, line, Color(1, 1, 1, 1), 1.0)
 	vp.add_child(copy)
 	# Crop at Center et/ou Crop Ends : masque persistant (UPDATE_ALWAYS) aligné sur le
 	# viewport de session.
@@ -8041,6 +8168,7 @@ func _update_realistic_live(path, line, offset, shadow_color, opacity, behind_la
 	var copy = sess["copy"]
 	_apply_bake_copy_props(copy, line, scale_f, bulge, radial, loop_nat)
 	copy.position = tsize * 0.5 - center * scale_f
+	_attach_round_end_silhouettes(copy, line, Color(1, 1, 1, 1), 1.0)
 	# Crop at Center / Crop Ends : synchronise le masque avec l'état courant.
 	var crop_on = _path_crop_on(radial, blur_px)
 	var ends_on = _path_ends_on(path, blur_px, _is_line_closed(line))
