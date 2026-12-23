@@ -23,6 +23,9 @@ var DropShadowPatternsScript
 var OverlayShadowPatternsScript
 var SelectionShadowToggleScript
 var GlobalIlluminationScript
+var ShadowOpacityScript
+var SimpleFadeScript
+var ShadowMergeScript
 var dropshadow_paths
 var dropshadow_walls
 var dropshadow_objects
@@ -39,6 +42,9 @@ var dropshadow_patterns
 var overlay_shadow_patterns
 var selection_shadow_toggle
 var global_illumination
+var shadow_opacity
+var simple_fade
+var shadow_merge
 
 var store_last_valid_selection = []
 
@@ -120,6 +126,21 @@ func has_selection_changed() -> bool:
 
 func initialise_dropshadow():
 
+	# ── Opacity scale of the map (first: the modules read their defaults while starting) ──
+	ShadowOpacityScript = ResourceLoader.load(Global.Root + "lib/ShadowOpacity.gd", "GDScript", true)
+	shadow_opacity = ShadowOpacityScript.new()
+	shadow_opacity.global = Global
+	shadow_opacity.core = self
+	shadow_opacity.logging_level = logging_level
+	shadow_opacity.prepare()
+
+	# ── Sizes of the Simple wall and path shadows (before any shadow is made) ──
+	SimpleFadeScript = ResourceLoader.load(Global.Root + "lib/SimpleFade.gd", "GDScript", true)
+	simple_fade = SimpleFadeScript.new()
+	simple_fade.global = Global
+	simple_fade.core = self
+	simple_fade.prepare()
+
 	# ── Historique undo/redo (créé en premier : sans dépendance) ─────────
 	ShadowHistoryScript = ResourceLoader.load(Global.Root + "lib/ShadowHistory.gd", "GDScript", true)
 	if ShadowHistoryScript != null:
@@ -138,6 +159,7 @@ func initialise_dropshadow():
 	dropshadow_paths.core = self
 	dropshadow_paths.logging_level = logging_level
 	dropshadow_paths.shadow_history = shadow_history
+	shadow_opacity.set_defaults(dropshadow_paths, "paths")
 	dropshadow_paths.initialise()
 	if dropshadow_paths.has_method("_init_presets"):
 		dropshadow_paths._init_presets()
@@ -150,6 +172,7 @@ func initialise_dropshadow():
 	dropshadow_walls.core = self
 	dropshadow_walls.logging_level = logging_level
 	dropshadow_walls.shadow_history = shadow_history
+	shadow_opacity.set_defaults(dropshadow_walls, "walls")
 	dropshadow_walls.initialise()
 	if dropshadow_walls.has_method("_init_presets"):
 		dropshadow_walls._init_presets()
@@ -164,6 +187,7 @@ func initialise_dropshadow():
 		dropshadow_objects.dropshadow_paths = dropshadow_paths
 		dropshadow_objects.dropshadow_walls = dropshadow_walls
 		dropshadow_objects.shadow_history = shadow_history
+		shadow_opacity.set_defaults(dropshadow_objects, "objects")
 		dropshadow_objects.initialise()
 		if dropshadow_objects.has_method("_init_presets"):
 			dropshadow_objects._init_presets()
@@ -366,6 +390,32 @@ func initialise_dropshadow():
 	else:
 		outputlog("Warning: LightShadows.gd not found, light shadow softness disabled", 0)
 
+	# ── Merge overlapping shadows (last: after the modules in every frame) ──
+	ShadowMergeScript = ResourceLoader.load(Global.Root + "lib/merge/ShadowMerge.gd", "GDScript", true)
+	if ShadowMergeScript != null and dropshadow_objects != null and level_settings_patch != null:
+		shadow_merge = ShadowMergeScript.new()
+		shadow_merge.name = "SoftShadowsMerge"
+		shadow_merge.Global = Global
+		shadow_merge.object_shader = dropshadow_objects._shadow_shader
+		Global.Editor.add_child(shadow_merge)
+		shadow_merge.set_merge(level_settings_patch.merge_overlaps)
+	else:
+		outputlog("Warning: ShadowMerge.gd not found, overlapping shadows not merged", 0)
+
+	Global.Editor.connect("tree_exiting", self, "_free_detached_panels")
+
+
+# The map is closing. These Select Tool panels are outside of the tree while they have nothing
+# to show: nothing else would free them.
+func _free_detached_panels() -> void:
+	for owner in [dropshadow_objects, overlay_shadow_objects, dropshadow_patterns, overlay_shadow_patterns, selection_shadow_toggle]:
+		if owner == null:
+			continue
+		var ui = owner.ui_config if owner == dropshadow_objects else owner.ui
+		var panel = ui.get("container")
+		if is_instance_valid(panel) and panel.get_parent() == null:
+			panel.queue_free()
+
 
 # Pause/resume each module's _monitor_timer during the map-load critical
 # window. Without this, monitors (especially walls' aggressive "orphaned
@@ -463,6 +513,10 @@ func start() -> void:
 	timer.start()
 
 func _on_map_load_timer():
+	# A map made before v1.8.0: its object opacities, before any of them is used.
+	shadow_opacity.convert_map()
+	if shadow_opacity.same_enabled:
+		shadow_opacity.update_sliders()
 	# Pre-process: LevelSettingsPatch mutates ModMapData first so modules
 	# skip creating shadows we'd just remove. Flash-free map load.
 	if level_settings_patch != null:

@@ -487,6 +487,10 @@ static func _extract_sprite(viewport: Viewport, shadow_sprite: Sprite, mod = nul
 	if shadow_sprite == null:
 		_dbg(mod, "extract: shadow_sprite is null, abort")
 		return null
+	# Its opacity changed while this image was being drawn: the shadow stays live, and is baked again later.
+	var drawn = viewport.get_child(0).material
+	if shadow_sprite.material is ShaderMaterial and drawn.get_shader_param("shadow_strength") != shadow_sprite.material.get_shader_param("shadow_strength"):
+		return null
 
 	var vp_tex := viewport.get_texture()
 	if vp_tex == null:

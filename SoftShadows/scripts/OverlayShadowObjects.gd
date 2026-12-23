@@ -614,6 +614,10 @@ func _restore_source_sprite(ov) -> void:
 		src.remove_meta("_ovr_saved_sma")
 
 func _on_frame_pre_draw() -> void:
+	# Another map was opened: this one is gone, but the signal is still there.
+	if not is_instance_valid(global.Editor):
+		VisualServer.disconnect("frame_pre_draw", self, "_on_frame_pre_draw")
+		return
 	if _active.empty():
 		return
 	var dead = []

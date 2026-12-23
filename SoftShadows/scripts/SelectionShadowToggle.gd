@@ -20,9 +20,10 @@
 # Only the setting the user touches is written, to every selected asset whose
 # shadow is ON; its other settings stay as they are. A setting whose range
 # differs between types is shown as a percentage and mapped proportionally
-# onto each type's own range. The values shown are those of the first
-# selected asset that uses the setting. Each module applies its part through
-# shared_apply() (one history transaction per module).
+# onto each type's own range (not the opacity: it means the same for all types).
+# The values shown are those of the first selected asset that uses the setting.
+# Each module applies its part through shared_apply() (one history transaction
+# per module).
 
 var global
 var core = null
@@ -270,6 +271,8 @@ func _on_toggled(pressed: bool) -> void:
 # kind: "slider" | "check" | "color" | "radio" | "dial"
 # ranges: per type [min, max] (sliders). Same range for every present type ->
 # native values; otherwise the slider shows 0..100 % (proportional mapping).
+# same_scale: a value means the same for every type -> always native values, on
+# the part of the range that the present types share.
 # extra: keys written along with the value (e.g. the Blur Control style stamp).
 
 func _blur_style() -> bool:
@@ -281,7 +284,7 @@ func _blur_style() -> bool:
 
 func _row_specs() -> Array:
 	var r = []
-	r.append({"id": "opacity", "label": "Opacity", "kind": "slider", "types": ALL_TYPES, "step": 0.01,
+	r.append({"id": "opacity", "label": "Opacity", "kind": "slider", "types": ALL_TYPES, "step": 0.01, "same_scale": true,
 		"ranges": {"objects": [0.05, 2.0], "walls": [0.05, 1.0], "paths": [0.05, 1.0], "patterns": [0.05, 2.0]}})
 	if _blur_style():
 		r.append({"id": "blur", "label": "Blur", "kind": "slider", "types": ALL_TYPES, "step": 0.01,
@@ -395,6 +398,8 @@ func _common_range(spec: Dictionary):
 			continue
 		if rng == null:
 			rng = r
+		elif spec.get("same_scale", false):
+			rng = [max(rng[0], r[0]), min(rng[1], r[1])]
 		elif rng[0] != r[0] or rng[1] != r[1]:
 			return null
 	return rng
@@ -481,6 +486,9 @@ func _build_slider_row(box, spec: Dictionary, value, src_type: String) -> void:
 	row.add_child(sb)
 	box.add_child(row)
 	_rows[spec["id"]] = {"spec": spec, "row": row, "slider": s, "spin": sb, "percent": percent}
+	# The patterns keep their own opacity: for them, the row still works.
+	if spec["id"] == "opacity" and not _types.has("patterns"):
+		core.shadow_opacity.update_row(row)
 
 func _build_check_row(box, spec: Dictionary, value: bool) -> void:
 	var row = HBoxContainer.new()

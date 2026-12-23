@@ -19,10 +19,11 @@ const SHADOW_DATA_KEY = "DropShadow"
 const USER_DEFAULTS_KEY = "DropShadowUserDefaults"
 const USER_DEFAULTS_WALL_KEY = "DropShadowUserDefaultsWall"
 
-const FACTORY_DEFAULTS = {
+# A variable: its opacities depend on the map (lib/ShadowOpacity.gd).
+var FACTORY_DEFAULTS = {
 	"enabled": false,
 	"opacity": 0.6,
-	"opacity_realistic": 0.65,
+	"opacity_realistic": 0.6,
 	"softness": 2.75,
 	"direction": 2,
 	"spread": 0.25,
@@ -56,7 +57,7 @@ const FACTORY_DEFAULTS = {
 	"shadow_layer": 0,
 	"render_mode": "simple",  # "simple" = mesh géométrique | "realistic" = silhouette texturée (mode B)
 	"realistic_blur": 0.35,  # flou du mode realistic (0 = net), 0..1 -> 0..REALISTIC_BLUR_MAX_PX
-	"simple_blur": 0.4,  # Blur-style UI for Simple mode: 0..1 -> 0..SIMPLE_BLUR_MAX_PX (absolute px)
+	"simple_blur": 0.35,  # Blur-style UI for Simple mode: 0..1 -> 0..SIMPLE_BLUR_MAX_PX (absolute px)
 	# Bulge : renflement local de l'ombre par-dessus l'offset de base rigide. La zone
 	# [entry, exit] (fractions de la longueur du path) bombe d'un vecteur (bulge dial),
 	# lié par défaut à l'offset principal (délier = direction indépendante via le dial).
@@ -572,7 +573,7 @@ func _live_update_realistic(path, cfg: Dictionary, changed = []) -> bool:
 		var vsx = (tsize.x + 2.0 * blur_vp) / tsize.x
 		var vsy = (tsize.y + 2.0 * blur_vp) / tsize.y
 		mat.set_shader_param("shadow_color", shadow_color)
-		mat.set_shader_param("shadow_strength", opacity)
+		mat.set_shader_param("shadow_strength", _shown_opacity(opacity))
 		mat.set_shader_param("blur_px", blur_vp)
 		mat.set_shader_param("alpha_boost", _realistic_alpha_boost(blur_px))
 		mat.set_shader_param("mip_lod", k[1])
@@ -596,8 +597,8 @@ func _live_update_realistic(path, cfg: Dictionary, changed = []) -> bool:
 		if radial_shape_changed and _make_radial(cfg, line) != null:
 			return false
 		mat.set_shader_param("shadow_color", shadow_color)
-		mat.set_shader_param("shadow_strength", opacity)
-		_attach_round_end_silhouettes(first, line, shadow_color, opacity)
+		mat.set_shader_param("shadow_strength", _shown_opacity(opacity))
+		_attach_round_end_silhouettes(first, line, shadow_color, _shown_opacity(opacity))
 		first.position = offset
 		# Bombage : maj des uniformes de déplacement (vertex shader) sans rebuild.
 		if _bulge_enabled(cfg):
@@ -615,8 +616,8 @@ func _live_update_realistic(path, cfg: Dictionary, changed = []) -> bool:
 			first.mesh = _build_silhouette_strip(line, _make_bulge(cfg, line), _make_radial(cfg, line))
 		if mat is ShaderMaterial:
 			mat.set_shader_param("shadow_color", shadow_color)
-			mat.set_shader_param("shadow_strength", opacity)
-		_attach_round_end_silhouettes(first, line, shadow_color, opacity)
+			mat.set_shader_param("shadow_strength", _shown_opacity(opacity))
+		_attach_round_end_silhouettes(first, line, shadow_color, _shown_opacity(opacity))
 		return true
 	return false
 
@@ -1070,6 +1071,8 @@ func build_shadow_mesh_side(points: PoolVector2Array, normals: Array,
 	arrays[ArrayMesh.ARRAY_INDEX] = indices
 
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	# For the merged shadows (lib/merge/strip_shape.gd)
+	mesh.set_meta("ss_line", points)
 	return mesh
 
 func build_shadow_mesh_both(points: PoolVector2Array, normals: Array,
@@ -1171,6 +1174,7 @@ func build_shadow_mesh_both(points: PoolVector2Array, normals: Array,
 	arr[ArrayMesh.ARRAY_COLOR] = colors
 	arr[ArrayMesh.ARRAY_INDEX] = indices
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	mesh.set_meta("ss_line", points)
 	return mesh
 
 # Build a rounded line-cap mesh as a half-ellipse (or quarter-ellipse for
@@ -1850,7 +1854,7 @@ func _build_path_tool_ui():
 	pt_ui["settings"] = pt_settings
 
 	# Opacity
-	pt_settings.add_child(_make_pt_slider_row("Opacity", "opacity", 0.05, 1.0, 0.05, DEFAULT_SHADOW_CONFIG["opacity"]))
+	pt_settings.add_child(_make_pt_slider_row("Opacity", "opacity", 0.05, 1.0, 0.01, DEFAULT_SHADOW_CONFIG["opacity"]))
 	# Spread (Simple mode only)
 	var pt_spread_row = _make_pt_slider_row("Spread", "spread", 0.0, 3.0, 0.05, DEFAULT_SHADOW_CONFIG["spread"])
 	pt_ui["spread_hbox"] = pt_spread_row
@@ -2681,7 +2685,7 @@ func build_select_tool_ui():
 	var opacity_slider = HSlider.new()
 	opacity_slider.min_value = 0.05
 	opacity_slider.max_value = 1.0
-	opacity_slider.step = 0.05
+	opacity_slider.step = 0.01
 	opacity_slider.value = DEFAULT_SHADOW_CONFIG["opacity"]
 	opacity_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	opacity_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -2691,7 +2695,7 @@ func build_select_tool_ui():
 	var opacity_spin = SpinBox.new()
 	opacity_spin.min_value = 0.05
 	opacity_spin.max_value = 1.0
-	opacity_spin.step = 0.05
+	opacity_spin.step = 0.01
 	opacity_spin.value = DEFAULT_SHADOW_CONFIG["opacity"]
 	opacity_spin.connect("value_changed", self, "_on_spin_changed", ["opacity"])
 	opacity_hbox.add_child(opacity_spin)
@@ -5675,7 +5679,7 @@ func _bevel_points_for_side(source_points: PoolVector2Array, sign_dir: float, is
 				var next_pt = source_points[(i + 1) % pt_count] if is_closed else source_points[i + 1]
 				var seg_in_len = source_points[i].distance_to(prev_pt)
 				var seg_out_len = source_points[i].distance_to(next_pt)
-				var d = min(bevel_dist, seg_in_len * 0.4, seg_out_len * 0.4)
+				var d = min(bevel_dist, min(seg_in_len, seg_out_len) * 0.4)
 
 				var p_before = source_points[i] - dir_in * d
 				var p_after = source_points[i] + dir_out * d
@@ -5763,7 +5767,7 @@ func _bevel_points_for_both(pts: PoolVector2Array, closed: bool) -> PoolVector2A
 				var next_pt = pts[(i + 1) % pt_count] if closed else pts[i + 1]
 				var seg_in_len = pts[i].distance_to(prev_pt)
 				var seg_out_len = pts[i].distance_to(next_pt)
-				var d = min(bevel_dist, seg_in_len * 0.4, seg_out_len * 0.4)
+				var d = min(bevel_dist, min(seg_in_len, seg_out_len) * 0.4)
 
 				var p_before = pts[i] - dir_in * d
 				var p_after = pts[i] + dir_out * d
@@ -6350,7 +6354,7 @@ func create_shadow(path, config: Dictionary):
 
 	var original_count = source_points.size() - start_ext_count - end_ext_count
 
-	var opacity = config["opacity"]
+	var opacity = _shown_opacity(config["opacity"])
 	var direction = int(config["direction"])
 	# Crop to the visible (opaque) band of the path texture: transparent padding
 	# at the texture edges is excluded from the shadow footprint. Interior holes
@@ -6369,24 +6373,17 @@ func create_shadow(path, config: Dictionary):
 	# "Simple Sliders" style, PER SHADOW: a shadow keeps rendering in the style
 	# it was last edited in (slider_style), regardless of the global setting,
 	# until a size slider is touched. Absent key = legacy classic.
-	# - Blur style (1): the opaque core reaches the INNER visible edges of the
-	#   texture (the deepest dip on each side, so it never pokes out of bumpy
-	#   silhouettes), and simple_blur (0..1) adds an ABSOLUTE fade beyond —
-	#   0..SIMPLE_BLUR_MAX_PX, like the realistic blur, regardless of width.
+	# - Blur style (1): simple_blur (0..1) is an ABSOLUTE length, like the
+	#   realistic blur: 0..SIMPLE_BLUR_MAX_PX, regardless of width. The opaque
+	#   core never pokes out of bumpy silhouettes. See lib/SimpleFade.gd.
 	#   The stored spread value is irrelevant here.
 	# - Classic style (0, Spread + Softness): width-relative sizes.
 	if int(config.get("slider_style", 0)) == 1:
-		var inner0 = crop_vband[2]
-		var inner1 = crop_vband[3]
-		if inner1 < inner0:
-			# Degenerate inner band (dips crossing): collapse to its midpoint.
-			var inner_mid = (inner0 + inner1) * 0.5
-			inner0 = inner_mid
-			inner1 = inner_mid
-		spread_px = max((inner1 - inner0) * 0.5 * line.width, 0.0)
-		softness_px = float(config.get("simple_blur", 0.4)) * SIMPLE_BLUR_MAX_PX
-		# Recenter on the inner band instead of the outer one.
-		crop_shift_px = ((inner0 + inner1) * 0.5 - 0.5) * line.width
+		var sizes = core.simple_fade.sizes(crop_vband, line.width, float(config.get("simple_blur", 0.4)) * SIMPLE_BLUR_MAX_PX)
+		spread_px = sizes[0]
+		softness_px = sizes[1]
+		crop_shift_px = sizes[2]
+		opacity *= sizes[3]
 
 	# Start shadow from the center of the path (offset = 0)
 	# The path texture is drawn ON TOP (show_behind_parent), so it covers
@@ -6551,6 +6548,8 @@ func create_shadow(path, config: Dictionary):
 			var t_in = (source_points[1] - p0).normalized()
 			var outward_s = -t_in
 			var normal_s = Vector2(-t_in.y, t_in.x)
+			# The strip is shifted the same way (build_shadow_mesh_side).
+			p0 += normal_s * radial_offset
 			if cap_asymmetric:
 				if cap_factor_a > 0.001:
 					var cap_a = _build_cap_mesh(p0, outward_s, normal_s,
@@ -6582,6 +6581,7 @@ func create_shadow(path, config: Dictionary):
 			var t_out = (pN - source_points[last_idx - 1]).normalized()
 			var outward_e = t_out
 			var normal_e = Vector2(-t_out.y, t_out.x)
+			pN += normal_e * radial_offset
 			if cap_asymmetric:
 				if cap_factor_a > 0.001:
 					var cap_a = _build_cap_mesh(pN, outward_e, normal_e,
@@ -7232,6 +7232,7 @@ func _populate_path_end_crop(mcont, pts, reach, line):
 		ends.append({"p": pts[0], "t": -t0.normalized(), "cap": line.begin_cap_mode != Line2D.LINE_CAP_NONE})
 	if t1.length() > 0.001 and cut[1]:
 		ends.append({"p": pts[pts.size() - 1], "t": t1.normalized(), "cap": line.end_cap_mode != Line2D.LINE_CAP_NONE})
+	var cuts = []
 	for e in ends:
 		var c = e["p"] + e["t"] * (w2 if e["cap"] else 0.0)
 		var t = e["t"]
@@ -7244,6 +7245,9 @@ func _populate_path_end_crop(mcont, pts, reach, line):
 		mi.mesh = _end_crop_gradient_mesh(c, t, nrm, reach, 8.0, 2.0 * reach + 8.0)
 		mi.material = _crop_tint_mat_ends()
 		mcont.add_child(mi)
+		cuts.append([mcont.transform.xform(c) - mcont.get_parent().size * 0.5, t, reach * mcont.scale.x])
+	# For the merge of overlapping shadows: where these ends are, from the centre of the image.
+	mcont.get_parent().get_texture().set_meta("ss_cuts", cuts)
 
 func _path_crop_on(radial, blur_px) -> bool:
 	if radial == null or not radial.get("crop", false):
@@ -7446,7 +7450,7 @@ func _create_realistic_sharp(path, line, offset, shadow_color, opacity, behind_l
 		smat.shader = _get_silhouette_tint_shader()
 		smat.set_shader_param("tex", line.texture)
 		smat.set_shader_param("shadow_color", shadow_color)
-		smat.set_shader_param("shadow_strength", opacity)
+		smat.set_shader_param("shadow_strength", _shown_opacity(opacity))
 		_apply_silhouette_path_params(smat, line)
 		copy.material = smat
 	else:
@@ -7456,7 +7460,7 @@ func _create_realistic_sharp(path, line, offset, shadow_color, opacity, behind_l
 		var mat = ShaderMaterial.new()
 		mat.shader = _get_realistic_tint_shader()
 		mat.set_shader_param("shadow_color", shadow_color)
-		mat.set_shader_param("shadow_strength", opacity)
+		mat.set_shader_param("shadow_strength", _shown_opacity(opacity))
 		mat.set_shader_param("uv_x_scale", _uv_x_scale_for(line))
 		var sp = _get_path_shader_params(line)
 		mat.set_shader_param("start_point", sp["sp"])
@@ -7467,7 +7471,7 @@ func _create_realistic_sharp(path, line, offset, shadow_color, opacity, behind_l
 		mat.set_shader_param("fade_distance", sp["fdist"])
 		_apply_bulge_uniforms(mat, bulge)
 		copy.material = mat
-	_attach_round_end_silhouettes(copy, line, shadow_color, opacity)
+	_attach_round_end_silhouettes(copy, line, shadow_color, _shown_opacity(opacity))
 	copy.position = offset
 	copy.z_as_relative = true
 	if behind_layer:
@@ -7667,6 +7671,8 @@ func _create_realistic_blurred(path, line, offset, shadow_color, opacity, behind
 			mimg.flip_y()
 			mask_tex = ImageTexture.new()
 			mask_tex.create_from_image(mimg, Texture.FLAG_FILTER)
+			if _ends_crop and mvp.get_texture().has_meta("ss_cuts"):
+				mask_tex.set_meta("ss_cuts", mvp.get_texture().get_meta("ss_cuts"))
 	vp.queue_free()
 	if img == null:
 		return
@@ -7791,7 +7797,7 @@ func _create_realistic_loop(path, line, offset, shadow_color, opacity, behind_la
 		smat.set_shader_param("tex", tex1)
 		smat.set_shader_param("tiled", false)
 		smat.set_shader_param("shadow_color", shadow_color)
-		smat.set_shader_param("shadow_strength", opacity)
+		smat.set_shader_param("shadow_strength", _shown_opacity(opacity))
 		mi.material = smat
 		mi.position = offset
 		mi.z_as_relative = true
@@ -7973,7 +7979,7 @@ func _apply_realistic_blur_params(mat, tsize, blur_px, scale_f, shadow_color, op
 	var blur_vp = k[0]
 	var mip_lod = k[1]
 	mat.set_shader_param("shadow_color", shadow_color)
-	mat.set_shader_param("shadow_strength", opacity)
+	mat.set_shader_param("shadow_strength", _shown_opacity(opacity))
 	mat.set_shader_param("texel", Vector2(1.0 / tsize.x, 1.0 / tsize.y))
 	mat.set_shader_param("blur_px", blur_vp)
 	mat.set_shader_param("alpha_boost", _realistic_alpha_boost(blur_px))
@@ -8199,6 +8205,7 @@ func _update_realistic_live(path, line, offset, shadow_color, opacity, behind_la
 			mpts = _bulge_disp_from(mpts, bulge)
 		if crop_on:
 			_populate_path_crop(mcont, mpts, int(radial.get("dir")), _is_line_closed(line), _path_crop_reach(blur_px, line.width))
+		mvp.get_texture().set_meta("ss_cuts", [])
 		if ends_on:
 			_populate_path_end_crop(mcont, mpts, _path_crop_reach(blur_px, line.width), line)
 	var spr = sess["sprite"]
@@ -9540,9 +9547,9 @@ func _get_path_containers_for_scope(scope: int) -> Array:
 
 	return containers
 
-# Blur-style shadows have a lighter factory opacity. Classic (Spread +
-# Softness) keeps the historical factory values untouched.
-const BLUR_STYLE_DEFAULT_OPACITY = 0.4
+# Opacity of new Simple shadows when Blur Control is "Blur". Lighter than the factory one on
+# maps made up to v1.7.7, the same on the others (lib/ShadowOpacity.gd).
+var BLUR_STYLE_DEFAULT_OPACITY = 0.6
 
 # Apply the style-dependent factory defaults onto a freshly built default
 # config (FACTORY + user defaults merge). Only fills opacity when the user
@@ -9576,6 +9583,41 @@ func on_simple_slider_style_changed():
 		# New/monitored tool shadows follow the new style immediately (their
 		# size values stay whatever the rows currently hold).
 		pt_ui["loaded_slider_style"] = 1 if _simple_blur_style_enabled() else 0
+
+# The opacity to draw a shadow with: its own, or the one of the whole map (lib/ShadowOpacity.gd).
+func _shown_opacity(own):
+	return core.shadow_opacity.shown(own) if core != null and core.shadow_opacity != null else own
+
+
+# The opacity of the whole map was turned on, off or changed: draws the shadows with it. Their
+# settings do not change. The Simple ones have it in their meshes, the others in their material.
+func refresh_shown_opacity() -> void:
+	refresh_simple_shadows()
+	_refresh_realistic_opacity()
+
+
+# A shadow whose image is still being made reads the opacity at the end.
+func _refresh_realistic_opacity() -> void:
+	for level in global.World.AllLevels:
+		for path in level.Pathways.get_children():
+			var config = _realistic_config_of(path)
+			if config == null:
+				continue
+			var opacity = _shown_opacity(config.get("opacity_realistic", config.get("opacity", DEFAULT_SHADOW_CONFIG["opacity"])))
+			for node in path.get_meta(SHADOW_META_KEY):
+				if is_instance_valid(node) and node.material is ShaderMaterial:
+					node.material.set_shader_param("shadow_strength", opacity)
+					if not (node is Sprite):
+						var color = config.get("shadow_color", Color(0, 0, 0, 1))
+						_attach_round_end_silhouettes(node, get_line2d(path), Color(color) if color is String else color, opacity)
+
+
+# The settings of a path that has a Realistic shadow now, or null.
+func _realistic_config_of(node):
+	if not node.has_meta(SHADOW_META_KEY) or not node.has_meta("node_id") or not (node.get_meta(SHADOW_META_KEY) is Array):
+		return null
+	var config = global.ModMapData.get(SHADOW_DATA_KEY, {}).get(str(node.get_meta("node_id")))
+	return config if config is Dictionary and config.get("render_mode", "simple") == "realistic" else null
 
 # Rebuild every enabled Simple-mode shadow on the map (all levels), from saved
 # config. Called by LevelSettingsPatch when the crop setting is toggled.

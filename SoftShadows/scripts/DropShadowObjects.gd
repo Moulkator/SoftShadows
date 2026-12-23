@@ -80,9 +80,10 @@ const LOCK_STATE_KEY = "DropShadowQualityLock"
 # tricks on Sprites parented to Props — only physical scene-tree position works.
 const BELOW_LAYER_CONTAINER_NAME = "DropShadowObjBelowLayer"
 
-const FACTORY_DEFAULTS = {
+# A variable: its opacity depends on the map (lib/ShadowOpacity.gd).
+var FACTORY_DEFAULTS = {
 	"enabled": false,
-	"opacity": 0.5,
+	"opacity": 0.6,
 	"blur": 0.2,
 	# Blur Control = Spread + Softness (per-shadow "slider_style" 0): spread =
 	# silhouette dilation, softness = blur. Blur Control = Blur (1, legacy
@@ -751,7 +752,7 @@ func create_shadow(obj, config: Dictionary):
 
 	remove_shadow(obj)
 
-	var opacity_val = config.get("opacity", 0.15)
+	var opacity_val = _shown_opacity(config.get("opacity", 0.15))
 	var blur_frac = config.get("blur", 0.1)
 	
 	var projected = config.get("shadow_mode", "offset") == "projected"
@@ -776,11 +777,6 @@ func create_shadow(obj, config: Dictionary):
 	# Spread + blur expansion
 	var total_blur = effective_frac * 160.0
 	var spread_val = _sz[1]
-
-	# Energy compensation — minimal, just prevents shadow from vanishing at high blur
-	var BASE_BLUR_PX = 2.0
-	var energy_comp = pow(max(total_blur, BASE_BLUR_PX) / BASE_BLUR_PX, 0.2)
-	energy_comp = clamp(energy_comp, 1.0, 1.8)
 
 	# Cap shader blur for quality, compensate with larger vertex_scale
 	var MAX_SHADER_BLUR = 90.0
@@ -820,7 +816,7 @@ func create_shadow(obj, config: Dictionary):
 	mat.set_shader_param("shadow_color", shadow_color)
 	mat.set_shader_param("blur_radius", shader_blur)
 	mat.set_shader_param("spread", spread_val)
-	mat.set_shader_param("shadow_strength", opacity_val * energy_comp)
+	mat.set_shader_param("shadow_strength", opacity_val)
 	mat.set_shader_param("blur_quality", blur_quality)
 	mat.set_shader_param("blur_steps", blur_steps)
 	mat.set_shader_param("vertex_scale_xy", vsxy)
@@ -2116,7 +2112,7 @@ func _fast_update_shadow(obj, config: Dictionary) -> bool:
 			return dropshadow_roofs.fast_update_roof_shadow(obj, config)
 		return false
 
-	var opacity_val = config.get("opacity", 0.15)
+	var opacity_val = _shown_opacity(config.get("opacity", 0.15))
 	var blur_frac = config.get("blur", 0.1)
 	
 	var projected = config.get("shadow_mode", "offset") == "projected"
@@ -2135,10 +2131,6 @@ func _fast_update_shadow(obj, config: Dictionary) -> bool:
 
 	var total_blur = effective_frac * 160.0
 	var spread_val = _sz[1]
-
-	var BASE_BLUR_PX = 2.0
-	var energy_comp = pow(max(total_blur, BASE_BLUR_PX) / BASE_BLUR_PX, 0.2)
-	energy_comp = clamp(energy_comp, 1.0, 1.8)
 
 	var MAX_SHADER_BLUR = 90.0
 	var shader_blur = min(total_blur, MAX_SHADER_BLUR)
@@ -2170,7 +2162,7 @@ func _fast_update_shadow(obj, config: Dictionary) -> bool:
 			mat.set_shader_param("shadow_color", shadow_color)
 			mat.set_shader_param("blur_radius", shader_blur)
 			mat.set_shader_param("spread", spread_val)
-			mat.set_shader_param("shadow_strength", opacity_val * energy_comp)
+			mat.set_shader_param("shadow_strength", opacity_val)
 			mat.set_shader_param("blur_quality", blur_quality)
 			mat.set_shader_param("blur_steps", blur_steps)
 			mat.set_shader_param("vertex_scale_xy", vsxy)
@@ -2208,6 +2200,51 @@ func _fast_update_shadow(obj, config: Dictionary) -> bool:
 	elif obj != _obj_tool_preview_node and _should_auto_bake():
 		_bake_debounce.schedule_bake(obj)
 	return true
+
+
+# The opacity to draw a shadow with: its own, or the one of the whole map (lib/ShadowOpacity.gd).
+func _shown_opacity(own):
+	return core.shadow_opacity.shown(own) if core != null and core.shadow_opacity != null else own
+
+
+# The opacity of the whole map was turned on, off or changed: draws the object shadows with
+# it. Their settings do not change.
+var _opacity_bake_timer = null
+func refresh_shown_opacity() -> void:
+	for level in global.World.AllLevels:
+		for obj in level.Objects.get_children():
+			if not obj.has_meta(SHADOW_META_KEY) or not obj.has_meta("_shadow_config"):
+				continue
+			var config = obj.get_meta("_shadow_config")
+			var sprite = get_sprite(obj)
+			if sprite == null or not (config is Dictionary):
+				continue
+			# A baked shadow is an image, made with the former opacity.
+			_baker_script.unbake(obj, SHADOW_META_KEY, sprite)
+			for node in obj.get_meta(SHADOW_META_KEY):
+				if is_instance_valid(node) and node.material is ShaderMaterial:
+					node.material.set_shader_param("shadow_strength", _shown_opacity(config.get("opacity", 0.15)))
+	_refresh_obj_tool_preview()
+	if not _should_auto_bake():
+		return
+	# Baked again together, once the opacity stops changing.
+	if _opacity_bake_timer == null or not is_instance_valid(_opacity_bake_timer):
+		_opacity_bake_timer = Timer.new()
+		_opacity_bake_timer.one_shot = true
+		_opacity_bake_timer.wait_time = 1.5
+		_opacity_bake_timer.connect("timeout", self, "_bake_live_shadows")
+		global.Editor.add_child(_opacity_bake_timer)
+	_opacity_bake_timer.start()
+
+
+func _bake_live_shadows() -> void:
+	var live = []
+	for level in global.World.AllLevels:
+		for obj in level.Objects.get_children():
+			if obj.has_meta(SHADOW_META_KEY) and not is_object_baked(obj):
+				live.append(obj)
+	if live.size() > 0 and _should_auto_bake():
+		bake_objects_sequential(live)
 
 
 #########################################################################################################
@@ -2358,6 +2395,10 @@ func _on_monitor_tick():
 func _on_frame_pre_draw():
 	"""Called by VisualServer before every frame render. Syncs shadow positions
 	with current object rotation/scale — eliminates 1-frame lag during rotation."""
+	# Another map was opened: this one is gone, but the signal is still there.
+	if not is_instance_valid(global.Editor):
+		VisualServer.disconnect("frame_pre_draw", self, "_on_frame_pre_draw")
+		return
 	_update_all_shadow_rotations()
 
 func _on_new_node_added(node):
@@ -2986,6 +3027,7 @@ func build_select_tool_ui():
 	var opacity_slider = HSlider.new()
 	opacity_slider.min_value = 0.05
 	opacity_slider.max_value = 2.0   # > 1 pushes the blurred halo toward full darkness
+	opacity_slider.allow_greater = true   # up to 3.6 on maps made before v1.8.0
 	opacity_slider.step = 0.01
 	opacity_slider.value = DEFAULT_SHADOW_CONFIG["opacity"]
 	opacity_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -2996,6 +3038,7 @@ func build_select_tool_ui():
 	var opacity_spin = SpinBox.new()
 	opacity_spin.min_value = 0.05
 	opacity_spin.max_value = 2.0
+	opacity_spin.allow_greater = true
 	opacity_spin.step = 0.01
 	opacity_spin.value = DEFAULT_SHADOW_CONFIG["opacity"]
 	opacity_spin.connect("value_changed", self, "_on_spin_changed", ["opacity"])
@@ -3862,7 +3905,7 @@ func _on_obj_tool_toggle(pressed: bool):
 func _build_place_settings_panel() -> VBoxContainer:
 	var vb = VBoxContainer.new()
 	vb.visible = false
-	for row_def in [["Opacity", "opacity", 0.05, 2.0, 0.05], ["Blur", "blur", 0.0, 1.0, 0.01], ["Spread", "spread", 0.0, 1.0, 0.01], ["Softness", "softness", 0.0, 1.0, 0.01]]:
+	for row_def in [["Opacity", "opacity", 0.05, 2.0, 0.01], ["Blur", "blur", 0.0, 1.0, 0.01], ["Spread", "spread", 0.0, 1.0, 0.01], ["Softness", "softness", 0.0, 1.0, 0.01]]:
 		var hbox = HBoxContainer.new()
 		hbox.add_constant_override("separation", 6)
 		var lbl = Label.new()
@@ -3873,6 +3916,7 @@ func _build_place_settings_panel() -> VBoxContainer:
 		slider.min_value = row_def[2]
 		slider.max_value = row_def[3]
 		slider.step = row_def[4]
+		slider.allow_greater = row_def[1] == "opacity"   # up to 3.6 on maps made before v1.8.0
 		slider.value = _place_value(row_def[1])
 		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -3882,6 +3926,7 @@ func _build_place_settings_panel() -> VBoxContainer:
 		spin.min_value = row_def[2]
 		spin.max_value = row_def[3]
 		spin.step = row_def[4]
+		spin.allow_greater = slider.allow_greater
 		spin.value = slider.value
 		spin.connect("value_changed", self, "_on_place_value_changed", [row_def[1]])
 		hbox.add_child(spin)

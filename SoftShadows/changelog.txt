@@ -1,5 +1,18 @@
 SOFT SHADOWS
 
+v1.8.0
+- Added "Merge overlapping shadows" in the Settings Tab: overlapping object, wall and path shadows look like one shadow
+- Added "Softer Simple shadows" in the Settings Tab: Simple wall and path shadows follow the width of the wall, with a softer fade
+- Added "Same opacity for all shadows" in the Settings Tab: one opacity for the whole map
+- The same opacity value now looks the same on every asset type
+- New default opacity (0.6) and Simple blur (0.35) for walls and paths
+- Existing maps keep their look: the new options are off and the former defaults are kept
+- More precise opacity sliders for walls and paths
+- Fixed realistic wall shadows flashing at their former place after a drag (Dungeondraft 1.3.0.0)
+- Fixed a thin line at the faded ends of path shadows (Extend with fade)
+- Fixed wall and path shadow corners being too round next to a very short segment
+- Fixed some leftovers staying in the background when opening another map
+
 v1.7.7
 - Added support for the Round Path Ends mod: realistic path shadows (sharp and blurred) now have round ends
 - Wrap Ends is hidden for paths with two round ends, and the choice that would cut a round end straight is greyed out

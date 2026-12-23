@@ -20,10 +20,11 @@ const PORTAL_OVERRIDES_KEY = "DropShadowPortalOverrides"
 const USER_DEFAULTS_KEY = "DropShadowUserDefaults"
 const USER_DEFAULTS_WALL_KEY = "DropShadowUserDefaultsWall"
 
-const FACTORY_DEFAULTS = {
+# A variable: its opacities depend on the map (lib/ShadowOpacity.gd).
+var FACTORY_DEFAULTS = {
 	"enabled": false,
 	"opacity": 0.6,
-	"opacity_realistic": 0.65,
+	"opacity_realistic": 0.6,
 	"softness": 2.75,
 	"direction": 2,
 	"spread": 0.25,
@@ -57,7 +58,7 @@ const FACTORY_DEFAULTS = {
 	"shadow_layer": 0,
 	"render_mode": "simple",   # "simple" = mesh géométrique | "realistic" = silhouette texturée floutée
 	"realistic_blur": 0.35,     # flou du mode realistic (0 = net) ; 0..1 -> 0..REALISTIC_BLUR_MAX_PX
-	"simple_blur": 0.4,        # Blur-style UI for Simple mode: 0..1 -> 0..SIMPLE_BLUR_MAX_PX (absolute px)
+	"simple_blur": 0.35,       # Blur-style UI for Simple mode: 0..1 -> 0..SIMPLE_BLUR_MAX_PX (absolute px)
 	"shadow_color": Color(0, 0, 0, 1)
 }
 
@@ -832,6 +833,8 @@ func build_shadow_mesh_side(points: PoolVector2Array, normals: Array,
 	arrays[ArrayMesh.ARRAY_INDEX] = indices
 
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	# For the merged shadows (lib/merge/strip_shape.gd)
+	mesh.set_meta("ss_line", points)
 	return mesh
 
 func build_shadow_mesh_both(points: PoolVector2Array, normals: Array,
@@ -926,6 +929,7 @@ func build_shadow_mesh_both(points: PoolVector2Array, normals: Array,
 	arr[ArrayMesh.ARRAY_COLOR] = colors
 	arr[ArrayMesh.ARRAY_INDEX] = indices
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	mesh.set_meta("ss_line", points)
 	return mesh
 
 # Build a rounded line-cap mesh as a half-ellipse (or quarter-ellipse for
@@ -1114,8 +1118,106 @@ func initialise() -> void:
 	if shadow_history != null and shadow_history.has_method("register_resync"):
 		shadow_history.register_resync(self, "_history_force_resync")
 
+	# See DRAGGED WALLS
+	VisualServer.connect("frame_pre_draw", self, "_hold_dragged_shadows")
+
 	outputlog("Drop Shadow Walls initialised. (ba-cleanup-v3)", 0)
 	outputlog("[BUILD: WALLS-BLURDEF-2]", 0)
+
+#########################################################################################################
+##
+## DRAGGED WALLS
+##
+#########################################################################################################
+
+# Dungeondraft 1.3 drags a wall by its transform. At the end, it puts that transform into the
+# wall's points: the wall goes back to the identity, and its lines are made again where it was
+# dragged. The sprite of a Realistic shadow belongs to the wall and is placed for the former
+# points: it jumped back to where the drag started, until the monitor placed it again, one to
+# three frames later. So, meanwhile, the sprites are moved as the wall's points were, and stay
+# where they were drawn. Dungeondraft 1.2 with the Unofficial Patch moves the points during the
+# drag: the walls keep the identity, and nothing happens here.
+var _dragged_walls = {}   # instance_id of the wall -> [weakref(wall), marks, [[weakref(sprite), its transform], ...]]
+
+# Every frame, just before it is drawn.
+func _hold_dragged_shadows() -> void:
+	# Another map was opened: this one is gone, but the signal is still there.
+	if not is_instance_valid(global.Editor):
+		VisualServer.disconnect("frame_pre_draw", self, "_hold_dragged_shadows")
+		return
+	for key in _dragged_walls.keys():
+		var held = _dragged_walls[key]
+		_dragged_walls.erase(key)
+		var wall = held[0].get_ref()
+		if wall == null or not wall.is_inside_tree() or wall.transform != Transform2D.IDENTITY:
+			continue
+		# How its points moved. Not at all: the drag was given up, the shadow goes back too.
+		var move = _drag_move(wall, held[1])
+		if move == null:
+			continue
+		for s in held[2]:
+			var sprite = s[0].get_ref()
+			# Not if it has already been placed again.
+			if sprite == null or not sprite.is_inside_tree() or sprite.transform != s[1]:
+				continue
+			var holder = sprite.get_parent().transform if sprite.get_parent() != wall else Transform2D.IDENTITY
+			sprite.transform = holder.affine_inverse() * move * holder * s[1]
+	# Walls are only dragged with the mouse: the selection is not looked at otherwise.
+	if not Input.is_mouse_button_pressed(BUTTON_LEFT):
+		return
+	for thing in global.Editor.Tools["SelectTool"].Selected:
+		# Its layer tells a wall fast enough for a big selection.
+		if not is_instance_valid(thing) or not (thing is Node2D) or thing.transform == Transform2D.IDENTITY:
+			continue
+		if thing.get_parent() == null or thing.get_parent().name != "Walls":
+			continue
+		var marks = _drag_marks(thing)
+		if marks.empty():
+			continue
+		var nid = thing.get_instance_id()
+		var sprites = []
+		for child in thing.get_children():
+			if child is Node2D and not (child is Line2D):
+				for s in [child] + child.get_children():
+					if s is Sprite and s.has_meta("_wall_r_owner") and int(s.get_meta("_wall_r_owner")) == nid:
+						sprites.append([weakref(s), s.transform])
+		if sprites.size() > 0:
+			_dragged_walls[nid] = [weakref(thing), marks, sprites]
+
+
+# Two points of the wall, in its own coordinates, far from each other (a closed wall ends where
+# it starts), then the number of the second one. Empty if the wall has no such points. Its
+# points, not its lines: some of its Line2D are not made again.
+static func _drag_marks(wall, far = -1) -> Array:
+	var points = wall.get("Points")
+	if points == null or points.size() < 2:
+		return []
+	if far < 0:
+		far = 1
+		for i in range(2, points.size()):
+			if points[i].distance_squared_to(points[0]) > points[far].distance_squared_to(points[0]):
+				far = i
+	if far >= points.size():
+		return []
+	return [points[0], points[far], far]
+
+
+# How the wall's points moved since the marks were taken: null if they did not.
+static func _drag_move(wall, was: Array):
+	var marks = _drag_marks(wall, was[2])
+	if marks.empty():
+		return null
+	var before = was[1] - was[0]
+	var after = marks[1] - marks[0]
+	if before.length() < 0.01 or after.length() < 0.01:
+		return null
+	var move = Transform2D(wrapf(after.angle() - before.angle(), -PI, PI), Vector2.ZERO)
+	move.x *= after.length() / before.length()
+	move.y *= after.length() / before.length()
+	move.origin = marks[0] - move.basis_xform(was[0])
+	if move.is_equal_approx(Transform2D.IDENTITY):
+		return null
+	return move
 
 #########################################################################################################
 ##
@@ -1800,7 +1902,7 @@ func _build_wall_tool_ui():
 	wt_ui["settings"] = wt_settings
 
 	# Opacity
-	wt_settings.add_child(_make_wt_slider_row("Opacity", "opacity", 0.05, 1.0, 0.05, DEFAULT_SHADOW_CONFIG["opacity"]))
+	wt_settings.add_child(_make_wt_slider_row("Opacity", "opacity", 0.05, 1.0, 0.01, DEFAULT_SHADOW_CONFIG["opacity"]))
 	# Spread (Simple mode only)
 	var wt_spread_row = _make_wt_slider_row("Spread", "spread", 0.0, 3.0, 0.05, DEFAULT_SHADOW_CONFIG["spread"])
 	wt_ui["spread_hbox"] = wt_spread_row
@@ -2488,7 +2590,7 @@ func build_select_tool_ui():
 	var opacity_slider = HSlider.new()
 	opacity_slider.min_value = 0.05
 	opacity_slider.max_value = 1.0
-	opacity_slider.step = 0.05
+	opacity_slider.step = 0.01
 	opacity_slider.value = DEFAULT_SHADOW_CONFIG["opacity"]
 	opacity_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	opacity_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -2498,7 +2600,7 @@ func build_select_tool_ui():
 	var opacity_spin = SpinBox.new()
 	opacity_spin.min_value = 0.05
 	opacity_spin.max_value = 1.0
-	opacity_spin.step = 0.05
+	opacity_spin.step = 0.01
 	opacity_spin.value = DEFAULT_SHADOW_CONFIG["opacity"]
 	opacity_spin.connect("value_changed", self, "_on_spin_changed", ["opacity"])
 	opacity_hbox.add_child(opacity_spin)
@@ -5114,7 +5216,7 @@ func _bevel_points_for_side(source_points: PoolVector2Array, sign_dir: float, is
 				var next_pt = source_points[(i + 1) % pt_count] if is_closed else source_points[i + 1]
 				var seg_in_len = source_points[i].distance_to(prev_pt)
 				var seg_out_len = source_points[i].distance_to(next_pt)
-				var d = min(bevel_dist, seg_in_len * 0.4, seg_out_len * 0.4)
+				var d = min(bevel_dist, min(seg_in_len, seg_out_len) * 0.4)
 
 				var p_before = source_points[i] - dir_in * d
 				var p_after = source_points[i] + dir_out * d
@@ -5198,7 +5300,7 @@ func _bevel_points_for_both(pts: PoolVector2Array, closed: bool) -> PoolVector2A
 				var next_pt = pts[(i + 1) % pt_count] if closed else pts[i + 1]
 				var seg_in_len = pts[i].distance_to(prev_pt)
 				var seg_out_len = pts[i].distance_to(next_pt)
-				var d = min(bevel_dist, seg_in_len * 0.4, seg_out_len * 0.4)
+				var d = min(bevel_dist, min(seg_in_len, seg_out_len) * 0.4)
 
 				var p_before = pts[i] - dir_in * d
 				var p_after = pts[i] + dir_out * d
@@ -5362,7 +5464,7 @@ func _apply_realistic_blur_params(mat, tsize, blur_px, scale_f, shadow_color, op
 		# pas sous-échantillonner (sinon alpha trop faible = ombre terne). Plafonné (perf).
 		quality = int(clamp(ceil(blur_vp), REALISTIC_BLUR_QUALITY, 40))
 	mat.set_shader_param("shadow_color", shadow_color)
-	mat.set_shader_param("shadow_strength", opacity)
+	mat.set_shader_param("shadow_strength", _shown_opacity(opacity))
 	mat.set_shader_param("texel", Vector2(1.0 / tsize.x, 1.0 / tsize.y))
 	mat.set_shader_param("blur_px", blur_vp)
 	mat.set_shader_param("alpha_boost", _realistic_alpha_boost(blur_px))
@@ -6226,6 +6328,8 @@ func create_realistic_shadow_wall(path, config: Dictionary, line):
 			mimg.flip_y()
 			mask_tex = ImageTexture.new()
 			mask_tex.create_from_image(mimg, Texture.FLAG_FILTER)
+			if _ends_crop:
+				mask_tex.set_meta("ss_cuts", mvp.get_texture().get_meta("ss_cuts"))
 	vp.queue_free()
 	if img == null:
 		if _wall_r_capturing.get(nid, -1) == gen:
@@ -6472,6 +6576,7 @@ func _update_wall_r_session(nid, path, line, radial, offset, shadow_color, opaci
 		mcont.position = s["container"].position
 		if crop_on:
 			_populate_wall_crop_mask(mcont, path, g["segments"], g["seg_xf"], g["line_inv"], int(radial.get("dir")), _wall_crop_reach(blur_px, g["tex_width"]))
+		mvp.get_texture().set_meta("ss_cuts", [])
 		if ends_on:
 			_populate_wall_end_crop(mcont, path, g["segments"], g["seg_xf"], g["line_inv"], _wall_crop_reach(blur_px, g["tex_width"]))
 	if s["sprite"].material is ShaderMaterial:
@@ -6915,6 +7020,7 @@ func _wall_true_ends(path, segments, seg_xf, line_inv) -> Array:
 # _wall_true_ends). Sans endcap, le crop se fait à l'extrémité du mur. Indépendant du
 # crop latéral, actif aussi en Both.
 func _populate_wall_end_crop(container, path, segments, seg_xf, line_inv, reach):
+	var cuts = []
 	for e in _wall_true_ends(path, segments, seg_xf, line_inv):
 		var t = e["t"]
 		var c = e["p"] + t * e["d_end"]
@@ -6927,6 +7033,9 @@ func _populate_wall_end_crop(container, path, segments, seg_xf, line_inv, reach)
 		mi.mesh = _end_crop_gradient_mesh(c, t, nrm, reach, 8.0, 2.0 * reach + 8.0)
 		mi.material = _crop_tint_mat_ends()
 		container.add_child(mi)
+		cuts.append([container.transform.xform(c) - container.get_parent().size * 0.5, t, reach * container.scale.x])
+	# For the merge of overlapping shadows: where these ends are, from the centre of the image.
+	container.get_parent().get_texture().set_meta("ss_cuts", cuts)
 
 # Gain d'alpha du flou : compense la silhouette DEMI-largeur du mode Side SANS crop
 # (deux fois moins de matière à portée du noyau -> alpha ~/2 à flou fort). Le clamp à 1
@@ -7647,7 +7756,7 @@ func create_shadow(path, config: Dictionary):
 	var start_ext_count = 0
 	var end_ext_count = 0
 
-	var opacity = config["opacity"]
+	var opacity = _shown_opacity(config["opacity"])
 	var direction = int(config["direction"])
 	var use_separate_extends = false  # legacy flag; no longer extends centerline
 
@@ -7677,22 +7786,16 @@ func create_shadow(path, config: Dictionary):
 	# "Simple Sliders" style, PER SHADOW: a shadow keeps rendering in the style
 	# it was last edited in (slider_style), regardless of the global setting,
 	# until a size slider is touched. Absent key = legacy classic.
-	# - Blur style (1): the opaque core reaches the INNER visible edges of the
-	#   texture (the deepest dip on each side), and simple_blur (0..1) adds an
-	#   ABSOLUTE fade beyond — 0..SIMPLE_BLUR_MAX_PX, like the realistic blur.
+	# - Blur style (1): simple_blur (0..1) is an ABSOLUTE length, like the
+	#   realistic blur: 0..SIMPLE_BLUR_MAX_PX, regardless of width. The opaque
+	#   core never pokes out of bumpy silhouettes. See lib/SimpleFade.gd.
 	# - Classic style (0, Spread + Softness): width-relative sizes.
 	if int(config.get("slider_style", 0)) == 1:
-		var inner0 = crop_b4[2]
-		var inner1 = crop_b4[3]
-		if inner1 < inner0:
-			# Degenerate inner band (dips crossing): collapse to its midpoint.
-			var inner_mid = (inner0 + inner1) * 0.5
-			inner0 = inner_mid
-			inner1 = inner_mid
-		spread_px = max((inner1 - inner0) * 0.5 * line.width, 0.0)
-		softness_px = float(config.get("simple_blur", 0.4)) * SIMPLE_BLUR_MAX_PX
-		# Recenter on the inner band instead of the outer one.
-		crop_shift_px = ((inner0 + inner1) * 0.5 - 0.5) * line.width
+		var sizes = core.simple_fade.sizes(crop_b4, line.width, float(config.get("simple_blur", 0.4)) * SIMPLE_BLUR_MAX_PX)
+		spread_px = sizes[0]
+		softness_px = sizes[1]
+		crop_shift_px = sizes[2]
+		opacity *= sizes[3]
 
 	var start_outer = 0.0
 	var start_inner = 0.0
@@ -8886,9 +8989,9 @@ func _get_current_level_walls_container():
 			return child
 	return null
 
-# Blur-style shadows have a lighter factory opacity. Classic (Spread +
-# Softness) keeps the historical factory values untouched.
-const BLUR_STYLE_DEFAULT_OPACITY = 0.4
+# Opacity of new Simple shadows when Blur Control is "Blur". Lighter than the factory one on
+# maps made up to v1.7.7, the same on the others (lib/ShadowOpacity.gd).
+var BLUR_STYLE_DEFAULT_OPACITY = 0.6
 
 # Apply the style-dependent factory defaults onto a freshly built default
 # config (FACTORY + user defaults merge). Only fills opacity when the user
@@ -8926,6 +9029,38 @@ func on_simple_slider_style_changed():
 
 # Walls drawn via the path tool have no render-mode radio: the size rows
 # only depend on the global slider style.
+
+# The opacity to draw a shadow with: its own, or the one of the whole map (lib/ShadowOpacity.gd).
+func _shown_opacity(own):
+	return core.shadow_opacity.shown(own) if core != null and core.shadow_opacity != null else own
+
+
+# The opacity of the whole map was turned on, off or changed: draws the shadows with it. Their
+# settings do not change. The Simple ones have it in their meshes, the others in their material.
+func refresh_shown_opacity() -> void:
+	refresh_simple_shadows()
+	_refresh_realistic_opacity()
+
+
+# A shadow whose image is still being made reads the opacity at the end.
+func _refresh_realistic_opacity() -> void:
+	for level in global.World.AllLevels:
+		for wall in level.Walls.get_children():
+			var config = _realistic_config_of(wall)
+			if config == null:
+				continue
+			var opacity = _shown_opacity(config.get("opacity_realistic", config.get("opacity", DEFAULT_SHADOW_CONFIG["opacity"])))
+			for node in wall.get_meta(SHADOW_META_KEY):
+				if is_instance_valid(node) and node.material is ShaderMaterial:
+					node.material.set_shader_param("shadow_strength", opacity)
+
+
+# The settings of a wall that has a Realistic shadow now, or null.
+func _realistic_config_of(node):
+	if not node.has_meta(SHADOW_META_KEY) or not node.has_meta("node_id") or not (node.get_meta(SHADOW_META_KEY) is Array):
+		return null
+	var config = global.ModMapData.get(SHADOW_DATA_KEY, {}).get(str(node.get_meta("node_id")))
+	return config if config is Dictionary and config.get("render_mode", "simple") == "realistic" else null
 
 # Rebuild every enabled Simple-mode shadow on the map (all levels), from saved
 # config. Called by LevelSettingsPatch when the crop setting is toggled.

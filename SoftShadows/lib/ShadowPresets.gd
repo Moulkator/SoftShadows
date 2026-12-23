@@ -51,16 +51,18 @@ const TOOL_ID = "__tool"
 #########################################################################################################
 
 static func _load_all() -> Dictionary:
+	# A new file starts on the common opacity scale (see ShadowOpacity.gd).
+	var fresh = {"_opacity_scale": 2}
 	var f = File.new()
 	if not f.file_exists(FILE_PATH):
-		return {}
+		return fresh
 	if f.open(FILE_PATH, File.READ) != OK:
-		return {}
+		return fresh
 	var txt = f.get_as_text()
 	f.close()
 	var res = JSON.parse(txt)
 	if res.error != OK or not (res.result is Dictionary):
-		return {}
+		return fresh
 	return res.result
 
 static func _save_all(all: Dictionary) -> void:

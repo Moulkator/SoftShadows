@@ -479,7 +479,7 @@ func _build_options_box(align):
 	_opts_box.add_child(spin_row)
 
 	_sl_range = _add_slider_row(_opts_box, "Max Distance", 32.0, 2048.0, 1.0, DEFAULT_RANGE, "px")
-	_sl_opacity = _add_slider_row(_opts_box, "Opacity", 0.0, 100.0, 1.0, DEFAULT_OPACITY, "%")
+	_sl_opacity = _add_slider_row(_opts_box, "Opacity", 0.0, 1.0, 0.01, DEFAULT_OPACITY / 100.0, "")
 	_sl_layer = _add_slider_row(_opts_box, "Layer", -500.0, 900.0, 1.0, float(DEFAULT_LAYER), "")
 
 	# Global Lighting (only shown while Roof Builder for Patterns runs): the
@@ -1263,9 +1263,13 @@ func _set_preview_badge(visible_now: bool):
 		_lbl_confirm.visible = visible_now
 
 
+# The slider goes from 0 to 1, like those of the other shadows. The map keeps percents.
+func _opacity_pct() -> int:
+	return int(round(_sl_opacity.value * 100.0)) if _sl_opacity != null else int(DEFAULT_OPACITY)
+
+
 func _preview_color() -> Color:
-	var opacity = (_sl_opacity.value if _sl_opacity != null else DEFAULT_OPACITY) / 100.0
-	return Color(0.0, 0.0, 0.0, opacity)
+	return Color(0.0, 0.0, 0.0, _opacity_pct() / 100.0)
 
 
 # Cheap updates that don't need geometry recomputation (opacity, layer)
@@ -1833,7 +1837,7 @@ func _draw_shadow_pattern(pts: Array):
 	if pat_tool == null:
 		return null
 
-	var opacity_pct = int(_sl_opacity.value) if _sl_opacity != null else int(DEFAULT_OPACITY)
+	var opacity_pct = _opacity_pct()
 	var tex = _get_shadow_texture(opacity_pct)
 	var layer = int(_sl_layer.value) if _sl_layer != null else DEFAULT_LAYER
 
@@ -1846,7 +1850,7 @@ func _draw_shadow_pattern(pts: Array):
 	# persisted by DD itself, so a map opened WITHOUT the mod still renders
 	# the shadow correctly (untextured pattern = white base × colour), just
 	# without the blur.
-	pat_tool.set("Color", Color(0.0, 0.0, 0.0, float(clamp(_sl_opacity.value, 0, 100)) / 100.0))
+	pat_tool.set("Color", Color(0.0, 0.0, 0.0, _opacity_pct() / 100.0))
 	pat_tool.set("ActiveLayer", layer)
 
 	var node_id = global.World.nextNodeID
@@ -1872,7 +1876,7 @@ func _draw_shadow_pattern(pts: Array):
 	if md is Dictionary:
 		if not md.has(BS_TEX_KEY):
 			md[BS_TEX_KEY] = {}
-		md[BS_TEX_KEY][str(node_id)] = int(clamp(_sl_opacity.value, 0, 100))
+		md[BS_TEX_KEY][str(node_id)] = _opacity_pct()
 	var new_shape = global.World.GetNodeByID(node_id)
 	# Never a roof for Roof Builder for Patterns (with its Pattern Tool option
 	# on, it would turn every new pattern shape into a roof)
@@ -2588,7 +2592,7 @@ func _apply_uchideshi_blur(shape):
 		# at our opacity — the shadow blur even survives without SoftShadows.
 		"use_texture": false,
 		"colour": Color(0.0, 0.0, 0.0, 1.0).to_html(),
-		"opacity": float(clamp(_sl_opacity.value, 0, 100)) / 100.0,
+		"opacity": _opacity_pct() / 100.0,
 		"reverse_alpha": false,
 		"shadow_direction": [0, 0]
 	}
@@ -3355,6 +3359,12 @@ func _dbg_ring(tag: String, sil_idx: int, ring: Array):
 #########################################################################################################
 
 func _on_tree_node_added(node):
+	# Another map was opened: this one is gone, but the signals are still there.
+	if not is_instance_valid(global.Editor):
+		var tree = Engine.get_main_loop()
+		tree.disconnect("node_added", self, "_on_tree_node_added")
+		tree.disconnect("node_removed", self, "_on_tree_node_removed")
+		return
 	_maybe_invalidate_highlight(node)
 
 

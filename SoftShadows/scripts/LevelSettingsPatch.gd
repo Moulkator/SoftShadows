@@ -79,6 +79,9 @@ const GLOBAL_CFG_MODE_KEY = "bake_mode"
 # Stored PER MAP like the cap: Blur on maps with no existing SoftShadows
 # data, classic on legacy maps.
 const SIMPLE_STYLE_KEY = "DropShadowSliderStyle"   # per-map int (0/1)
+# "Merge overlapping shadows" (lib/merge/ShadowMerge.gd). Per map: ON, but OFF on maps that
+# already had shadows before v1.8.0.
+const MERGE_KEY = "DropShadowMergeOverlaps"
 
 const ASSET_TYPES = ["objects", "walls", "paths", "roofs"]
 
@@ -129,6 +132,14 @@ var _bake_button: Button = null
 var _bake_manual_row: HBoxContainer = null
 var _slider_style_option: OptionButton = null  # "Simple Sliders" dropdown
 var simple_slider_style: int = 0             # 0 = Spread + Softness, 1 = Blur
+var merge_overlaps: bool = true
+
+# "Softer Simple shadows" (lib/SimpleFade.gd), "Same opacity for all shadows" (lib/ShadowOpacity.gd)
+var _fade_switch: CheckButton = null
+var _same_switch: CheckButton = null
+var _same_slider: HSlider = null
+var _redraw_timer: Timer = null
+var _redraw_cost = 0.0                       # seconds the last change took to show
 
 # Poll cadence for "is the LevelSettings panel built yet?" — fires from
 # Core.update(delta) at most a few times before injection succeeds.
@@ -156,6 +167,9 @@ func initialise():
 	# shadows (gating reads ModMapData[BAKE_MODE_KEY]) and before the tool UI.
 	global.ModMapData[BAKE_MODE_KEY] = _load_global_bake_mode()
 	_seed_slider_style()
+	if not global.ModMapData.has(MERGE_KEY):
+		global.ModMapData[MERGE_KEY] = not core.shadow_opacity.former_defaults
+	merge_overlaps = bool(global.ModMapData[MERGE_KEY])
 	# The tool panels are built before the per-map style is known: notify the
 	# modules once everything is wired so their rows match the seeded style.
 	call_deferred("_notify_slider_style_to_modules")
@@ -1094,9 +1108,110 @@ func build_bottom_controls(container):
 	vb.add_child(style_row)
 	vb.add_child(style_info[1])
 
+	# Rows: [label] [info] [switch], with its explanation below, then maybe its slider
+	_fade_switch = _add_switch_row(vb, "Softer Simple shadows", core.simple_fade.enabled, "_on_fade_toggled",
+		"For the Simple shadows of walls and paths that have the Blur slider. Their blur is counted from the widest part of the wall, so they follow its width, and their fade starts under the wall, as in Realistic. Turn it off for the look they had up to v1.7.7.")
+	_add_switch_row(vb, "Merge overlapping shadows", merge_overlaps, "_on_merge_toggled",
+		"Where the shadows of objects, walls and paths overlap, on any layer, they look like one shadow instead of getting darker. Each level on its own. Roofs, patterns, building and overlay shadows are not merged. Turn it off if a very busy map gets slow.")
+	var same = core.shadow_opacity
+	_same_switch = _add_switch_row(vb, "Same opacity for all shadows", same.same_enabled, "_on_same_opacity_toggled",
+		"Draws every object, wall and path shadow of the map with the opacity below. Turn it off to give each shadow its own opacity back: nothing is lost. Roofs, patterns, building and overlay shadows keep their own.")
+	_same_slider = _add_slider_row(vb, "Opacity", same.SAME_MIN, same.SAME_MAX, 0.01, same.same_value)
+	_update_option_rows()
+
 	margin.add_child(vb)
 	if container != null:
 		container.add_child(margin)
+
+# Row: [title] [info] [switch], then the explanation that the info button shows.
+func _add_switch_row(parent, title: String, pressed: bool, handler: String, text: String) -> CheckButton:
+	var row = HBoxContainer.new()
+	row.add_constant_override("separation", 6)
+	var lbl = Label.new()
+	lbl.text = title
+	row.add_child(lbl)
+	var info = _make_info_toggle(text)
+	row.add_child(info[0])
+	var switch = CheckButton.new()
+	switch.focus_mode = Control.FOCUS_NONE
+	switch.size_flags_horizontal = Control.SIZE_EXPAND + Control.SIZE_SHRINK_END
+	switch.pressed = pressed
+	switch.connect("toggled", self, handler)
+	row.add_child(switch)
+	parent.add_child(row)
+	parent.add_child(info[1])
+	return switch
+
+# Row: [title] [slider] [number], for an option that redraws many shadows.
+func _add_slider_row(parent, title: String, from: float, to: float, step: float, value: float) -> HSlider:
+	var row = HBoxContainer.new()
+	row.add_constant_override("separation", 6)
+	var lbl = Label.new()
+	lbl.text = title
+	lbl.rect_min_size.x = 60
+	row.add_child(lbl)
+	var slider = HSlider.new()
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var spin = SpinBox.new()
+	for ctrl in [slider, spin]:
+		ctrl.min_value = from
+		ctrl.max_value = to
+		ctrl.step = step
+		ctrl.value = value
+		row.add_child(ctrl)
+	slider.connect("value_changed", self, "_on_option_slider_changed", [spin])
+	spin.connect("value_changed", self, "_on_option_slider_changed", [slider])
+	parent.add_child(row)
+	return slider
+
+
+func _on_merge_toggled(pressed: bool):
+	merge_overlaps = pressed
+	global.ModMapData[MERGE_KEY] = pressed
+	if core.shadow_merge != null:
+		core.shadow_merge.set_merge(pressed)
+
+
+func _on_fade_toggled(_pressed: bool):
+	_apply_options()
+
+
+func _on_same_opacity_toggled(_pressed: bool):
+	_update_option_rows()
+	_apply_options()
+	core.shadow_opacity.update_sliders()
+
+
+func _update_option_rows():
+	core.shadow_opacity.grey_row(_same_slider.get_parent(), not _same_switch.pressed)
+
+
+# The shadows follow the slider, less often on a big map. On a very big one, they wait
+# until it stops moving.
+func _on_option_slider_changed(value: float, other: Range):
+	other.value = value
+	if _redraw_timer == null:
+		_redraw_timer = Timer.new()
+		_redraw_timer.one_shot = true
+		_redraw_timer.connect("timeout", self, "_apply_options")
+		global.Editor.add_child(_redraw_timer)
+	if _redraw_cost > 0.15:
+		_redraw_timer.start(0.25)
+	elif _redraw_timer.is_stopped():
+		_redraw_timer.start(max(0.03, _redraw_cost * 4.0))
+
+
+# Each of them redraws nothing when it did not change.
+func _apply_options():
+	if not VisualServer.is_connected("frame_post_draw", self, "_on_options_drawn"):
+		VisualServer.connect("frame_post_draw", self, "_on_options_drawn", [OS.get_ticks_msec()], CONNECT_ONESHOT)
+	core.simple_fade.set_enabled(_fade_switch.pressed)
+	core.shadow_opacity.set_same(_same_switch.pressed, _same_slider.value)
+
+
+func _on_options_drawn(start: int):
+	_redraw_cost = (OS.get_ticks_msec() - start) / 1000.0
 
 #########################################################################################################
 ## TREE DECORATION (cloud icon per level row)
